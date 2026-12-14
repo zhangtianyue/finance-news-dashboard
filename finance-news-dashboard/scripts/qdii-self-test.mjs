@@ -6,7 +6,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
+import { qdiiGroups } from "../src/lib/global-valuations.ts";
 import * as metrics from "../src/lib/qdii-metrics.ts";
+
+const catalog = qdiiGroups.flatMap((group) => group.items);
+assert.equal(new Set(catalog.map((item) => item.code)).size, catalog.length);
+const nikkei = qdiiGroups.find((group) => group.id === "japan").items;
+for (const ticker of ["513000", "513520", "513880", "159866"]) {
+  assert.ok(nikkei.some((item) => item.code === ticker && item.tracking === "日经225"), ticker);
+}
+assert.ok(qdiiGroups.find((group) => group.id === "dow-jones").items.some(
+  (item) => item.code === "513400" && item.tracking === "道琼斯工业平均指数",
+));
 
 // Synthetic fixtures exercise production functions without touching real history or external APIs.
 const code = "513500";
