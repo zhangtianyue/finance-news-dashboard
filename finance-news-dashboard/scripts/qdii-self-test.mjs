@@ -11,6 +11,12 @@ import * as metrics from "../src/lib/qdii-metrics.ts";
 
 const catalog = qdiiGroups.flatMap((group) => group.items);
 assert.equal(new Set(catalog.map((item) => item.code)).size, catalog.length);
+const groupIds = qdiiGroups.map((group) => group.id);
+assert.deepEqual(groupIds.slice(0, 3), ["sp500", "sp500-consumer", "nasdaq100"]);
+assert.ok(qdiiGroups[1].items.some(
+  (item) => item.code === "159529" && item.tracking === "标普500消费精选指数",
+));
+assert.equal(groupIds[groupIds.indexOf("japan") + 1], "korea-semiconductor");
 const nikkei = qdiiGroups.find((group) => group.id === "japan").items;
 for (const ticker of ["513000", "513520", "513880", "159866"]) {
   assert.ok(nikkei.some((item) => item.code === ticker && item.tracking === "日经225"), ticker);
