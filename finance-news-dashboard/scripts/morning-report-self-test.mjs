@@ -60,3 +60,37 @@ assert.equal(fallback.cacheState, "stale");
 assert.equal(fallback.generatedAt, noNews.generatedAt);
 assert.equal(fallback.marketPulse.length, 10);
 console.log("Morning report failure and recovery checks passed");
+
+const { fetchEarningsCalendar, fetchMacroCalendar } = await import("../src/lib/morning-market.ts");
+globalThis.fetch = async (input) => {
+  const url = new URL(input);
+  if (url.hostname === "api.nasdaq.com") throw new Error("timeout");
+  const earnings = url.pathname.endsWith("earnings");
+  const doc = earnings ? {
+    entityIdType: "SP_EARNINGS",
+    columns: ["startdatetime", "ticker", "companyshortname", "intradaymarketcap", "dateisestimate", "startdatetimetype"],
+    rows: [
+      ["2026-12-29T02:00:00Z", "ABC", "Example", 2e9, true, "AMC"],
+      ["2026-12-29T14:00:00Z", "XYZ", "Next day", 4e9, false, "BMO"],
+    ],
+  } : {
+    entityIdType: "ECONOMIC_EVENT",
+    columns: ["startdatetime", "country_code", "econ_release"],
+    rows: [
+      ["2026-12-28T15:30:00Z", "US", "Fed Index"],
+      ["2026-12-28T16:05:00Z", "US", "CPI"],
+    ],
+  };
+  const body = JSON.stringify({ finance: { result: [{ documents: [
+    { ...doc, columns: doc.columns.map((id) => ({ id })) },
+  ] }] } });
+  return new Response(`<script data-url="/finance/visualization">${JSON.stringify({ body })}</script>`);
+};
+const macro = await fetchMacroCalendar("2026-12-28");
+assert.equal(macro.length, 1);
+assert.equal(macro[0].timeLabel, "23:30");
+const earnings = await fetchEarningsCalendar("2026-12-28");
+assert.equal(earnings.length, 1);
+assert.equal(earnings[0].category, "ABC");
+assert.match(earnings[0].detail, /预计日期 · 20\.0亿美元/);
+console.log("Fallback calendar dates and units passed");

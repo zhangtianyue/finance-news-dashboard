@@ -56,7 +56,7 @@ async function fetchJson<T>(url: URL, label: string, headers: HeadersInit): Prom
   const response = await fetch(url, {
     cache: "no-store",
     headers,
-    signal: AbortSignal.timeout(fetchTimeoutMs),
+    signal: AbortSignal.timeout(url.hostname === "api.nasdaq.com" ? 2200 : fetchTimeoutMs),
   });
   if (!response.ok) throw new Error(`${label}返回 ${response.status}`);
   return (await response.json()) as T;
@@ -331,12 +331,75 @@ function macroDetail(row: NonNullable<NonNullable<NasdaqEconomicResponse["data"]
   return parts.join(" / ") || "数值待公布";
 }
 
+// Yahoo's public calendar includes both detailed events and weekly counts. Read only
+// the named event table and check each timestamp rather than trusting the page date.
+async function yahooCalendar(date: string, kind: "economic" | "earnings") {
+  const url = `https://finance.yahoo.com/calendar/${kind}?day=${date}`;
+  const response = await fetch(url, {
+    cache: "no-store",
+    headers: { "User-Agent": "Mozilla/5.0" },
+    signal: AbortSignal.timeout(fetchTimeoutMs),
+  });
+  if (!response.ok) throw new Error(`Yahoo Calendar ${response.status}`);
+  const html = await response.text();
+  const entity = kind === "earnings" ? "SP_EARNINGS" : "ECONOMIC_EVENT";
+  const zone = kind === "earnings" ? "America/New_York" : "Asia/Shanghai";
+  for (const match of html.matchAll(/<script[^>]*\/finance\/visualization[^>]*>([\s\S]*?)<\/script>/g)) {
+    if (!match[1].includes(entity)) continue;
+    const data = JSON.parse(JSON.parse(match[1]).body);
+    const doc = data.finance?.result?.[0]?.documents?.[0];
+    if (doc?.entityIdType !== entity || !Array.isArray(doc.columns) || !Array.isArray(doc.rows)) continue;
+    const keys = doc.columns.map((col: { id: string }) => col.id);
+    const rows: { row: Record<string, unknown>; time: Date }[] = [];
+    for (const values of doc.rows) {
+      if (!Array.isArray(values)) continue;
+      const row = Object.fromEntries(keys.map((key: string, i: number) => [key, values[i]]));
+      const time = new Date(cleanField(row.startdatetime));
+      if (Number.isFinite(time.getTime()) && dateInTimeZone(time, zone) === date) rows.push({ row, time });
+    }
+    if (rows.length) return { rows, url };
+  }
+  throw new Error("备用日历无匹配日期的数据");
+}
+
 export async function fetchMacroCalendar(date: string): Promise<MorningCalendarItem[]> {
+  try {
+    return await nasdaqMacroCalendar(date);
+  } catch {
+    const { rows, url } = await yahooCalendar(date, "economic");
+    const countries: Record<string, string> = {
+      US: "United States", CN: "China", JP: "Japan", GB: "United Kingdom",
+      EU: "Euro Zone", DE: "Germany", HK: "中国香港", SG: "新加坡",
+    };
+    const events = rows.map(({ row, time }) => ({
+      country: countries[cleanField(row.country_code)] ?? cleanField(row.country_code),
+      eventName: cleanField(row.econ_release),
+      actual: fieldText(row.after_release_actual),
+      consensus: fieldText(row.consensus_estimate),
+      previous: fieldText(row.prior_release_actual),
+      beijingTime: new Intl.DateTimeFormat("zh-CN", {
+        timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+      }).format(time),
+    }));
+    return selectMacroEvents(date, events, url);
+  }
+}
+
+function fieldText(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : cleanField(value);
+}
+
+async function nasdaqMacroCalendar(date: string) {
   const url = new URL("https://api.nasdaq.com/api/calendar/economicevents");
   url.searchParams.set("date", date);
   const data = await fetchJson<NasdaqEconomicResponse>(url, "宏观日历", nasdaqHeaders);
   if (!data.data || !("rows" in data.data)) throw new Error("宏观日历格式异常");
-  const rows = data.data.rows ?? [];
+  return selectMacroEvents(date, data.data.rows ?? [], "https://www.nasdaq.com/market-activity/economic-calendar");
+}
+
+type MacroRow = NonNullable<NonNullable<NasdaqEconomicResponse["data"]>["rows"]>[number];
+
+function selectMacroEvents(date: string, rows: (MacroRow & { beijingTime?: string })[], url: string) {
   const candidates = rows
     .map((row, index) => {
       const country = cleanField(row.country);
@@ -371,12 +434,12 @@ export async function fetchMacroCalendar(date: string): Promise<MorningCalendarI
 
   return selected.map((item) => ({
     id: `macro-${date}-${item.index}`,
-    timeLabel: beijingTimeFromNewYork(date, cleanField(item.row.gmt), item.country),
+    timeLabel: item.row.beijingTime ?? beijingTimeFromNewYork(date, cleanField(item.row.gmt), item.country),
     category: countryNames[item.country] ?? item.country,
     title: translateEventName(item.eventName),
     detail: macroDetail(item.row),
-    importance: item.score >= 10 ? "high" : item.score >= 8 ? "medium" : "normal",
-    url: "https://www.nasdaq.com/market-activity/economic-calendar",
+    importance: item.score >= 10 ? "high" as const : item.score >= 8 ? "medium" as const : "normal" as const,
+    url,
   }));
 }
 
@@ -399,7 +462,7 @@ function parseMarketCap(value: unknown) {
 
 function formatMarketCap(value: number) {
   if (value >= 1e12) return `${(value / 1e12).toFixed(2)}万亿美元`;
-  if (value >= 1e9) return `${(value / 1e9).toFixed(value >= 1e11 ? 0 : 1)}亿美元`;
+  if (value >= 1e9) return `${(value / 1e8).toFixed(value >= 1e11 ? 0 : 1)}亿美元`;
   return `${(value / 1e6).toFixed(0)}百万美元`;
 }
 
@@ -411,11 +474,33 @@ function earningsTimeLabel(value: unknown) {
 }
 
 export async function fetchEarningsCalendar(date: string): Promise<MorningCalendarItem[]> {
+  try {
+    return await nasdaqEarningsCalendar(date);
+  } catch {
+    const { rows, url } = await yahooCalendar(date, "earnings");
+    return selectEarnings(date, rows.map(({ row }) => ({
+      symbol: cleanField(row.ticker),
+      name: cleanField(row.companyshortname),
+      time: row.startdatetimetype === "AMC" ? "time-after-hours"
+        : row.startdatetimetype === "BMO" ? "time-pre-market" : "",
+      epsForecast: typeof row.epsestimate === "number" ? `$${row.epsestimate}` : "",
+      marketCap: fieldText(row.intradaymarketcap),
+      estimated: row.dateisestimate === true,
+    })), url);
+  }
+}
+
+async function nasdaqEarningsCalendar(date: string) {
   const url = new URL("https://api.nasdaq.com/api/calendar/earnings");
   url.searchParams.set("date", date);
   const data = await fetchJson<NasdaqEarningsResponse>(url, "财报日历", nasdaqHeaders);
   if (!data.data || !("rows" in data.data)) throw new Error("财报日历格式异常");
-  const rows = data.data.rows ?? [];
+  return selectEarnings(date, data.data.rows ?? [], "https://www.nasdaq.com/market-activity/earnings");
+}
+
+type EarningsRow = NonNullable<NonNullable<NasdaqEarningsResponse["data"]>["rows"]>[number];
+
+function selectEarnings(date: string, rows: (EarningsRow & { estimated?: boolean })[], url: string) {
   const seenCompanies = new Set<string>();
   return rows
     .map((row, index) => ({
@@ -441,9 +526,9 @@ export async function fetchEarningsCalendar(date: string): Promise<MorningCalend
         timeLabel: earningsTimeLabel(item.row.time),
         category: item.symbol,
         title: item.name,
-        detail: `${formatMarketCap(item.marketCap)}${eps ? ` / EPS预期 ${eps}` : ""}`,
+        detail: `${item.row.estimated ? "预计日期 · " : ""}${formatMarketCap(item.marketCap)}${eps ? ` / EPS预期 ${eps}` : ""}`,
         importance: item.marketCap >= 1e11 ? "high" as const : item.marketCap >= 1e10 ? "medium" as const : "normal" as const,
-        url: "https://www.nasdaq.com/market-activity/earnings",
+        url,
       };
     });
 }

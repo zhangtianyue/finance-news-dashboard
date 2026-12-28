@@ -581,6 +581,11 @@ async function generateMorningReport(force: boolean): Promise<MorningReport> {
     report.risks.bullets = [];
   }
   report.cacheState = Object.values(feeds).some((feed) => feed?.cached) ? "stale" : "fresh";
+  const alternate = [
+    context.macroCalendar[0]?.url.startsWith("https://finance.yahoo.com/") ? "宏观日历" : "",
+    context.earningsCalendar[0]?.url.startsWith("https://finance.yahoo.com/") ? "重点财报" : "",
+  ].filter(Boolean);
+  if (alternate.length) notices.push(`${alternate.join("、")}使用 Yahoo Finance 备用日程，覆盖范围可能不同`);
   if (notices.length) report.refreshNotice = notices.join("；");
   latest = report;
   await persistLatestReport(report);
