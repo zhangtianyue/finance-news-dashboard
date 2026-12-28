@@ -103,7 +103,9 @@ export async function generateMetadata({ searchParams }: HomeProps): Promise<Met
 
 export default async function Home({ searchParams }: HomeProps) {
   const { initialView, initialMarketHeatMode } = await parseDashboardParams(searchParams);
-  const report = (await getLatestReport()) ?? createEmptyReport();
+  const report = initialView === "report"
+    ? (await getLatestReport()) ?? createEmptyReport()
+    : { ...createEmptyReport(), cacheState: "stale" as const, refreshNotice: undefined };
   const valuations = createGlobalValuationSnapshot();
   const initialToday = shanghaiDateValue();
 

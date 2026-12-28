@@ -360,12 +360,14 @@ function CalendarPanel({
   date,
   timeZoneLabel,
   items,
+  unavailable,
 }: {
   title: string;
   subtitle: string;
   date: string;
   timeZoneLabel: string;
   items: MorningCalendarItem[];
+  unavailable?: boolean;
 }) {
   const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
   const dateLabel = dateMatch
@@ -425,7 +427,9 @@ function CalendarPanel({
           })}
         </div>
       ) : (
-        <div className="px-4 py-6 text-sm text-slate-500">今日暂无高影响事件</div>
+        <div className="px-4 py-6 text-sm text-slate-500">
+          {unavailable ? "数据暂时不可用" : "当日暂无符合条件的事件"}
+        </div>
       )}
     </section>
   );
@@ -2307,14 +2311,16 @@ export function ReportDashboard({
       if (!response.ok) {
         throw new Error(`刷新失败：${response.status}`);
       }
-      setReport((await response.json()) as MorningReport);
+      const next = (await response.json()) as MorningReport;
+      if (!next.generatedAt) throw new Error("暂无有效早报");
+      setReport(next);
     } catch (err) {
       const message = err instanceof Error ? err.message : "刷新失败";
-      setError(`${message}，已保留当前早报`);
+      setError(`${message}，${report.generatedAt ? "已保留当前早报" : "请稍后重试"}`);
     } finally {
       setIsRefreshing(false);
     }
-  }, [isRefreshing]);
+  }, [isRefreshing, report.generatedAt]);
 
   const refreshQdiiQuotes = useCallback(async () => {
     if (qdiiRequestInFlight.current) return;
@@ -3067,16 +3073,21 @@ export function ReportDashboard({
             ) : null}
 
         {activeView === "report" ? (
-          <>
+          !report.generatedAt ? (
+            <div role="status" className="py-6 text-sm text-slate-500">
+              {isRefreshing || (report.cacheState === "stale" && !error) ? "正在获取早报..." : "暂无可用早报"}
+            </div>
+          ) : <>
             <MarketPulseGrid items={report.marketPulse} />
 
             <div className="mb-6 grid items-start gap-6 lg:grid-cols-2">
               <CalendarPanel
-                title="今日宏观日历"
+                title={report.date === initialToday ? "今日宏观日历" : "宏观日历"}
                 subtitle="优先展示可能影响利率、汇率和中国资产定价的事件，时间均已换算为北京时间（UTC+8）"
                 date={report.date}
                 timeZoneLabel="北京时间"
                 items={report.macroCalendar}
+                unavailable={report.unavailable?.macroCalendar}
               />
               <CalendarPanel
                 title="重点财报"
@@ -3084,6 +3095,7 @@ export function ReportDashboard({
                 date={report.date}
                 timeZoneLabel="美东交易日"
                 items={report.earningsCalendar}
+                unavailable={report.unavailable?.earningsCalendar}
               />
             </div>
 
@@ -3098,7 +3110,7 @@ export function ReportDashboard({
               ))}
             </div>
 
-            <div className="grid gap-5 lg:grid-cols-3">
+            {report.summary.bullets.length > 0 && <div className="grid gap-5 lg:grid-cols-3">
               <Section
                 icon={<Sparkles className="size-4" />}
                 title={report.summary.title}
@@ -3114,7 +3126,7 @@ export function ReportDashboard({
                 title={report.risks.title}
                 bullets={report.risks.bullets}
               />
-            </div>
+            </div>}
 
             <div className="mt-8 grid gap-5 lg:grid-cols-2">
               {sourceOrder.map((source) => (
@@ -3124,7 +3136,7 @@ export function ReportDashboard({
                       {sourceLabel(source)}
                     </h2>
                     <span className="font-mono text-xs text-slate-500">
-                      Top {report.sources[source].length}
+                      {report.sources[source].length && !report.sourceStatus[source].ok ? "缓存 · " : ""}Top {report.sources[source].length}
                     </span>
                   </div>
                   <NewsList items={report.sources[source]} />

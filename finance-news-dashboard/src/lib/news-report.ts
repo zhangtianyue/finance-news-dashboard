@@ -3,7 +3,9 @@ import path from "path";
 import { revalidateTag, unstable_cache } from "next/cache";
 import {
   createEmptyMorningMarketContext,
-  fetchMorningMarketContext,
+  fetchEarningsCalendar,
+  fetchMacroCalendar,
+  fetchMarketPulse,
   type MarketPulseItem,
   type MorningCalendarItem,
   type MorningMarketContext,
@@ -41,6 +43,7 @@ export type MorningReport = {
   focusTags: string[];
   cacheState?: "fresh" | "stale";
   refreshNotice?: string;
+  unavailable?: Partial<Record<keyof MorningMarketContext, boolean>>;
 };
 
 const SOURCE_NAMES: Record<SourceId, string> = {
@@ -57,9 +60,8 @@ const DEFAULT_SOURCES: SourceId[] = ["cls", "wallstreetcn"];
 const expectedSourceCount = 10;
 const reportDir = path.join(process.cwd(), "data", "reports");
 const latestReportPath = path.join(reportDir, "latest.json");
-const fetchTimeoutMs = 5000;
+const fetchTimeoutMs = 2500;
 const fetchAttemptCount = 2;
-const morningReportCacheTag = "morning-report-v3";
 const morningReportRevalidateSeconds = 20 * 60;
 
 function isFreshReport(report: MorningReport) {
@@ -266,7 +268,7 @@ async function fetchSourceOnce(source: SourceId, count: number): Promise<NewsIte
       .filter((item): item is NonNullable<typeof item> => item != null)
       .slice(0, count);
 
-    if (validItems.length < count) {
+    if (!validItems.length) {
       throw new Error(
         `${SOURCE_NAMES[source]}仅返回 ${validItems.length}/${count} 条有效热点`,
       );
@@ -317,10 +319,11 @@ function statusFor(items: NewsItem[]) {
 function buildReport(
   sources: Record<SourceId, NewsItem[]>,
   marketContext: MorningMarketContext,
+  asOf = new Date(),
 ): MorningReport {
   const all = DEFAULT_SOURCES.flatMap((source) => sources[source]);
   const analysisItems = deduplicateForAnalysis(all);
-  const { date, label } = shanghaiDateTime();
+  const { date, label } = shanghaiDateTime(asOf);
 
   const aiHardware = pick(analysisItems, [
     "光模块",
@@ -443,7 +446,7 @@ function buildReport(
 
   return {
     date,
-    generatedAt: new Date().toISOString(),
+    generatedAt: asOf.toISOString(),
     generatedAtLabel: label,
     sources,
     sourceStatus: {
@@ -482,45 +485,107 @@ function buildReport(
   };
 }
 
-export async function generateMorningReport(): Promise<MorningReport> {
-  const [entries, marketContext] = await Promise.all([
-    Promise.allSettled(
-      DEFAULT_SOURCES.map(async (source) => [source, await fetchSource(source)] as const),
-    ),
-    fetchMorningMarketContext(),
-  ]);
-  const sources: Record<SourceId, NewsItem[]> = { cls: [], wallstreetcn: [] };
-  const errors: string[] = [];
+type Feed<T> = { items: T[]; checkedAt: number; cached?: boolean };
 
-  entries.forEach((entry, index) => {
-    const source = DEFAULT_SOURCES[index];
-    if (entry.status === "fulfilled") {
-      sources[entry.value[0]] = entry.value[1];
-    } else {
-      const message = entry.reason instanceof Error ? entry.reason.message : "未知错误";
-      errors.push(`${SOURCE_NAMES[source]}：${message}`);
-    }
+// A rejected source never replaces a successful entry. Calendar cache keys include the trading date.
+async function readFeed<T>(
+  key: string,
+  load: () => Promise<T[]>,
+  force: boolean,
+): Promise<Feed<T> | null> {
+  const tag = `morning-v4:${key}`;
+  const fetchFeed = async () => ({ items: await load(), checkedAt: Date.now() });
+  const cached = unstable_cache(fetchFeed, [tag], {
+    tags: [tag],
+    revalidate: morningReportRevalidateSeconds,
   });
+  try {
+    if (force) {
+      const live = await fetchFeed();
+      // Invalidate only successful feeds. A cache failure must not discard the live result.
+      if (isVercelRuntime()) {
+        try {
+          revalidateTag(tag, "max");
+        } catch {
+          console.warn("Morning feed invalidation failed:", key);
+        }
+      }
+      return live;
+    }
+    const saved = await cached();
+    return { ...saved, cached: Date.now() - saved.checkedAt >= morningReportRevalidateSeconds * 1000 };
+  } catch (error) {
+    console.warn("Morning feed unavailable:", key, error instanceof Error ? error.message : "unknown");
+    return null;
+  }
+}
 
-  if (errors.length) {
-    throw new Error(`早报更新未完成，已保留上一版。${errors.join("；")}`);
+let latest: MorningReport | null = null;
+let refreshPromise: Promise<MorningReport> | null = null;
+let lastManualRefresh = 0;
+
+async function generateMorningReport(force: boolean): Promise<MorningReport> {
+  const { date } = shanghaiDateTime();
+  const [cls, wallstreetcn, pulse, macro, earnings] = await Promise.all([
+    readFeed("cls", () => fetchSource("cls"), force),
+    readFeed("wallstreetcn", () => fetchSource("wallstreetcn"), force),
+    readFeed("market", fetchMarketPulse, force),
+    readFeed(`macro:${date}`, () => fetchMacroCalendar(date), force),
+    readFeed(`earnings:${date}`, () => fetchEarningsCalendar(date), force),
+  ]);
+
+  const previous = latest ?? (!isVercelRuntime() ? await readLocalLatestReport() : null);
+  const sameDay = previous?.date === date ? previous : null;
+  if (!cls && !wallstreetcn && !pulse && !macro && !earnings) {
+    if (!previous) throw new Error("早报数据源暂时均不可用");
+    return { ...previous, cacheState: "stale", refreshNotice: `更新失败，保留上次早报（${previous.generatedAtLabel}）。` };
   }
 
-  const report = buildReport(sources, marketContext);
+  const current = { cls: cls?.cached ? [] : cls?.items ?? [], wallstreetcn: wallstreetcn?.cached ? [] : wallstreetcn?.items ?? [] };
+  const context = {
+    marketPulse: pulse?.items ?? sameDay?.marketPulse ?? [],
+    macroCalendar: macro?.items ?? sameDay?.macroCalendar ?? [],
+    earningsCalendar: earnings?.items ?? sameDay?.earningsCalendar ?? [],
+  };
+  const report = buildReport(current, context, new Date(Math.max(
+    cls?.checkedAt ?? 0, wallstreetcn?.checkedAt ?? 0, pulse?.checkedAt ?? 0,
+    macro?.checkedAt ?? 0, earnings?.checkedAt ?? 0,
+  )));
+  report.date = date;
+  const notices: string[] = [];
+  const feeds = { cls, wallstreetcn, marketPulse: pulse, macroCalendar: macro, earningsCalendar: earnings };
+  const labels = { ...SOURCE_NAMES, marketPulse: "隔夜行情", macroCalendar: "宏观日历", earningsCalendar: "重点财报" };
+  report.unavailable = {};
+  for (const id of DEFAULT_SOURCES) {
+    const feed = feeds[id];
+    const fallback = feed?.cached ? feed.items : sameDay?.sources[id];
+    if ((!feed || feed.cached) && fallback?.length) {
+      report.sources[id] = fallback;
+      report.sourceStatus[id] = { ok: false, count: report.sources[id].length, message: "历史缓存" };
+    }
+    if (!feed || feed.cached) {
+      notices.push(`${labels[id]}${report.sources[id].length ? "为缓存" : "暂不可用"}`);
+    }
+  }
+  for (const key of ["marketPulse", "macroCalendar", "earningsCalendar"] as const) {
+    if (!feeds[key] || feeds[key].cached) {
+      const unavailable = !feeds[key] && !context[key].length;
+      report.unavailable[key] = unavailable;
+      notices.push(`${labels[key]}${unavailable ? "暂不可用" : "为缓存"}`);
+    }
+  }
+  if (!report.sourceStatus.cls.ok && !report.sourceStatus.wallstreetcn.ok) {
+    report.focusTags = [];
+    report.summary.bullets = [];
+    report.marketImpact.bullets = [];
+    report.risks.bullets = [];
+  }
+  report.cacheState = Object.values(feeds).some((feed) => feed?.cached) ? "stale" : "fresh";
+  if (notices.length) report.refreshNotice = notices.join("；");
+  latest = report;
   await persistLatestReport(report);
   return report;
 }
-
-const getCachedMorningReport = unstable_cache(
-  async () => generateMorningReport(),
-  [morningReportCacheTag],
-  {
-    revalidate: morningReportRevalidateSeconds,
-    tags: [morningReportCacheTag],
-  },
-);
-
-let refreshPromise: Promise<MorningReport> | null = null;
 
 export function createEmptyReport(): MorningReport {
   const report = buildReport(
@@ -531,55 +596,39 @@ export function createEmptyReport(): MorningReport {
     ...report,
     generatedAt: "",
     generatedAtLabel: "暂无可用缓存",
-    refreshNotice: "新闻或盘前数据暂时不可用，页面其他功能不受影响。",
+    summary: { ...report.summary, bullets: [] },
+    marketImpact: { ...report.marketImpact, bullets: [] },
+    risks: { ...report.risks, bullets: [] },
+    unavailable: { marketPulse: true, macroCalendar: true, earningsCalendar: true },
+    refreshNotice: "早报暂时不可用，请稍后重试。",
   };
 }
 
 export async function getLatestReport(): Promise<MorningReport | null> {
-  if (!isVercelRuntime()) {
-    const localReport = await readLocalLatestReport();
-    if (localReport) {
-      if (isFreshReport(localReport)) return { ...localReport, cacheState: "fresh" };
-      return {
-        ...localReport,
-        cacheState: "stale",
-        refreshNotice: "当前先显示本地旧缓存，正在后台获取最新早报。",
-      };
-    }
+  const previous = latest ?? (!isVercelRuntime() ? await readLocalLatestReport() : null);
+  if (previous && previous.date === shanghaiDateTime().date && isFreshReport(previous)) {
+    return previous;
   }
-
+  if (previous && !isVercelRuntime()) {
+    return { ...previous, cacheState: "stale", refreshNotice: "当前显示上次早报，正在检查更新。" };
+  }
   try {
-    return await getCachedMorningReport();
-  } catch (error) {
-    console.error("Morning report cache read failed", error);
-    return await readLocalLatestReport();
+    return await generateMorningReport(false);
+  } catch {
+    return previous ? { ...previous, cacheState: "stale", refreshNotice: "更新失败，显示上次早报。" } : null;
   }
 }
 
-export function refreshLatestReport(): Promise<MorningReport> {
+export function refreshLatestReport(manual = false): Promise<MorningReport> {
   if (refreshPromise) return refreshPromise;
-
-  refreshPromise = (async () => {
-    if (!isVercelRuntime()) {
-      const previous = await readLocalLatestReport();
-      try {
-        return await generateMorningReport();
-      } catch (error) {
-        if (!previous) throw error;
-        const message = error instanceof Error ? error.message : "早报更新失败";
-        return { ...previous, refreshNotice: message };
-      }
-    }
-
-    revalidateTag(morningReportCacheTag, { expire: 0 });
-    const report = await getCachedMorningReport();
-    return {
-      ...report,
-      refreshNotice: "早报已完成更新；上游异常时会继续保留上一版。",
-    };
-  })().finally(() => {
-    refreshPromise = null;
-  });
-
+  if (manual && latest && Date.now() - lastManualRefresh < 15_000 && latest.date === shanghaiDateTime().date) {
+    return Promise.resolve(latest);
+  }
+  refreshPromise = generateMorningReport(true)
+    .then((report) => {
+      if (manual && report.cacheState === "fresh") lastManualRefresh = Date.now();
+      return report;
+    })
+    .finally(() => { refreshPromise = null; });
   return refreshPromise;
 }

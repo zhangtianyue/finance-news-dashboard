@@ -45,50 +45,21 @@ const pulseDefinitions: PulseDefinition[] = [
   { symbol: "HG=F", label: "铜", group: "商品", format: "copper" },
 ];
 
-const fetchTimeoutMs = 8000;
+const fetchTimeoutMs = 3500;
 const nasdaqHeaders = {
   Accept: "application/json, text/plain, */*",
   Origin: "https://www.nasdaq.com",
   "User-Agent": "Mozilla/5.0",
 };
 
-function shanghaiDate(date = new Date()) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(date);
-  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
-  return `${get("year")}-${get("month")}-${get("day")}`;
-}
-
 async function fetchJson<T>(url: URL, label: string, headers: HeadersInit): Promise<T> {
-  let lastError: unknown;
-
-  for (let attempt = 1; attempt <= 2; attempt += 1) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), fetchTimeoutMs);
-    try {
-      const response = await fetch(url, {
-        cache: "no-store",
-        headers,
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`${label}返回 ${response.status}`);
-      return (await response.json()) as T;
-    } catch (error) {
-      lastError = error;
-      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300));
-    } finally {
-      clearTimeout(timeout);
-    }
-  }
-
-  if (lastError instanceof Error && lastError.name === "AbortError") {
-    throw new Error(`${label}请求超过 ${fetchTimeoutMs / 1000} 秒`);
-  }
-  throw lastError instanceof Error ? lastError : new Error(`${label}抓取失败`);
+  const response = await fetch(url, {
+    cache: "no-store",
+    headers,
+    signal: AbortSignal.timeout(fetchTimeoutMs),
+  });
+  if (!response.ok) throw new Error(`${label}返回 ${response.status}`);
+  return (await response.json()) as T;
 }
 
 function formatMarketTime(timestamp: unknown) {
@@ -145,7 +116,7 @@ type YahooSparkResponse = {
   };
 };
 
-async function fetchMarketPulse(): Promise<MarketPulseItem[]> {
+export async function fetchMarketPulse(): Promise<MarketPulseItem[]> {
   const url = new URL("https://query2.finance.yahoo.com/v7/finance/spark");
   url.search = new URLSearchParams({
     symbols: pulseDefinitions.map((item) => item.symbol).join(","),
@@ -360,11 +331,12 @@ function macroDetail(row: NonNullable<NonNullable<NasdaqEconomicResponse["data"]
   return parts.join(" / ") || "数值待公布";
 }
 
-async function fetchMacroCalendar(date: string): Promise<MorningCalendarItem[]> {
+export async function fetchMacroCalendar(date: string): Promise<MorningCalendarItem[]> {
   const url = new URL("https://api.nasdaq.com/api/calendar/economicevents");
   url.searchParams.set("date", date);
   const data = await fetchJson<NasdaqEconomicResponse>(url, "宏观日历", nasdaqHeaders);
-  const rows = Array.isArray(data.data?.rows) ? data.data.rows : [];
+  if (!data.data || !("rows" in data.data)) throw new Error("宏观日历格式异常");
+  const rows = data.data.rows ?? [];
   const candidates = rows
     .map((row, index) => {
       const country = cleanField(row.country);
@@ -438,11 +410,12 @@ function earningsTimeLabel(value: unknown) {
   return "时间待定";
 }
 
-async function fetchEarningsCalendar(date: string): Promise<MorningCalendarItem[]> {
+export async function fetchEarningsCalendar(date: string): Promise<MorningCalendarItem[]> {
   const url = new URL("https://api.nasdaq.com/api/calendar/earnings");
   url.searchParams.set("date", date);
   const data = await fetchJson<NasdaqEarningsResponse>(url, "财报日历", nasdaqHeaders);
-  const rows = Array.isArray(data.data?.rows) ? data.data.rows : [];
+  if (!data.data || !("rows" in data.data)) throw new Error("财报日历格式异常");
+  const rows = data.data.rows ?? [];
   const seenCompanies = new Set<string>();
   return rows
     .map((row, index) => ({
@@ -473,16 +446,6 @@ async function fetchEarningsCalendar(date: string): Promise<MorningCalendarItem[
         url: "https://www.nasdaq.com/market-activity/earnings",
       };
     });
-}
-
-export async function fetchMorningMarketContext(): Promise<MorningMarketContext> {
-  const date = shanghaiDate();
-  const [marketPulse, macroCalendar, earningsCalendar] = await Promise.all([
-    fetchMarketPulse(),
-    fetchMacroCalendar(date),
-    fetchEarningsCalendar(date),
-  ]);
-  return { marketPulse, macroCalendar, earningsCalendar };
 }
 
 export function createEmptyMorningMarketContext(): MorningMarketContext {
