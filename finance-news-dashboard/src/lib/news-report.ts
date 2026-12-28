@@ -531,7 +531,7 @@ async function generateMorningReport(force: boolean): Promise<MorningReport> {
     readFeed("wallstreetcn", () => fetchSource("wallstreetcn"), force),
     readFeed("market", fetchMarketPulse, force),
     readFeed(`macro:${date}`, () => fetchMacroCalendar(date), force),
-    readFeed(`earnings:${date}`, () => fetchEarningsCalendar(date), force),
+    readFeed(`earnings:v2:${date}`, () => fetchEarningsCalendar(date), force),
   ]);
 
   const previous = latest ?? (!isVercelRuntime() ? await readLocalLatestReport() : null);

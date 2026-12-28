@@ -68,9 +68,13 @@ globalThis.fetch = async (input) => {
   const earnings = url.pathname.endsWith("earnings");
   const doc = earnings ? {
     entityIdType: "SP_EARNINGS",
-    columns: ["startdatetime", "ticker", "companyshortname", "intradaymarketcap", "dateisestimate", "startdatetimetype"],
+    columns: ["startdatetime", "ticker", "companyshortname", "intradaymarketcap", "dateisestimate", "startdatetimetype", "epsestimate"],
     rows: [
-      ["2026-12-29T02:00:00Z", "ABC", "Example", 2e9, true, "AMC"],
+      ["2026-12-29T02:00:00Z", "ABC", "Example", 2e9, true, "AMC", 0.28],
+      ["2026-12-28T13:30:00Z", "DEF", "Estimated", 1.9e9, true, "BMO"],
+      ["2026-12-28T21:00:00Z", "GHI", "After", 1.8e9, false, "AMC"],
+      ["2026-12-28T13:30:00Z", "JKL", "Before", 1.7e9, false, "BMO"],
+      ["2026-12-28T15:00:00Z", "MNO", "Pending", 1.6e9, false, null],
       ["2026-12-29T14:00:00Z", "XYZ", "Next day", 4e9, false, "BMO"],
     ],
   } : {
@@ -90,7 +94,10 @@ const macro = await fetchMacroCalendar("2026-12-28");
 assert.equal(macro.length, 1);
 assert.equal(macro[0].timeLabel, "23:30");
 const earnings = await fetchEarningsCalendar("2026-12-28");
-assert.equal(earnings.length, 1);
+assert.deepEqual(earnings.map((item) => item.timeLabel), [
+  "预计盘后", "预计盘前", "美股盘后", "美股盘前", "时间待定",
+]);
 assert.equal(earnings[0].category, "ABC");
-assert.match(earnings[0].detail, /预计日期 · 20\.0亿美元/);
+assert.equal(earnings[0].detail, "20.0亿美元 / EPS预期 $0.28");
+assert.equal(earnings[1].detail, "19.0亿美元");
 console.log("Fallback calendar dates and units passed");

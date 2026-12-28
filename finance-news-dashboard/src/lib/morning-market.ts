@@ -466,10 +466,10 @@ function formatMarketCap(value: number) {
   return `${(value / 1e6).toFixed(0)}百万美元`;
 }
 
-function earningsTimeLabel(value: unknown) {
+function earningsTimeLabel(value: unknown, estimated = false) {
   const time = cleanField(value);
-  if (time === "time-pre-market") return "美股盘前";
-  if (time === "time-after-hours") return "美股盘后";
+  if (time === "time-pre-market") return estimated ? "预计盘前" : "美股盘前";
+  if (time === "time-after-hours") return estimated ? "预计盘后" : "美股盘后";
   return "时间待定";
 }
 
@@ -523,10 +523,10 @@ function selectEarnings(date: string, rows: (EarningsRow & { estimated?: boolean
       const eps = cleanField(item.row.epsForecast);
       return {
         id: `earnings-${date}-${item.symbol}`,
-        timeLabel: earningsTimeLabel(item.row.time),
+        timeLabel: earningsTimeLabel(item.row.time, item.row.estimated),
         category: item.symbol,
         title: item.name,
-        detail: `${item.row.estimated ? "预计日期 · " : ""}${formatMarketCap(item.marketCap)}${eps ? ` / EPS预期 ${eps}` : ""}`,
+        detail: `${formatMarketCap(item.marketCap)}${eps ? ` / EPS预期 ${eps}` : ""}`,
         importance: item.marketCap >= 1e11 ? "high" as const : item.marketCap >= 1e10 ? "medium" as const : "normal" as const,
         url,
       };
